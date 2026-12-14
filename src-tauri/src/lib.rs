@@ -74,27 +74,64 @@ async fn connect(
     if config.session_id.trim().is_empty() {
         return Err("Inserisci il codice sessione di AutoBridge Mac".to_string());
     }
-    if config.local_bind_ip.trim().is_empty() {
-        return Err("Seleziona un adattatore di rete".to_string());
-    }
-
     let (cmd_tx, cmd_rx) = mpsc::channel::<ProxyCommand>(8);
     *state.cmd_tx.lock().await = Some(cmd_tx);
 
     state.set_status(&app, "Connecting").await;
     state.log(&app, LogEntry::info(format!(
-        "Avvio proxy — Relay: {}  Sessione: {}  Adattatore: {}",
-        config.relay_url, config.session_id, config.local_bind_ip
+        "Avvio — Sessione: {}  Ascolto: {}",
+        config.session_id, proxy::effective_bind_ip(&config.local_bind_ip)
     ))).await;
 
     let state_clone = (*state).clone();
     let app_clone   = app.clone();
 
+    // Supervisore: riconnette da solo se il relay cade (stesso codice sessione),
+    // si ferma solo su Disconnetti, codice non valido o chiusura del Mac.
     tokio::spawn(async move {
-        match proxy::run_proxy(app_clone.clone(), state_clone.clone(), cmd_rx).await {
-            Ok(()) => {}
-            Err(e) => {
-                state_clone.log(&app_clone, LogEntry::error(format!("Proxy error: {e}"))).await;
+        use proxy::{ExitReason, ProxyError};
+        use std::time::Duration;
+        const MAX_RETRY: u32 = 40; // ~2 minuti di tentativi
+        let mut cmd_rx = cmd_rx;
+        let mut attempt: u32 = 0;
+        loop {
+            match proxy::run_proxy(app_clone.clone(), state_clone.clone(), &mut cmd_rx).await {
+                Ok(ExitReason::UserDisconnect) => break,
+                Ok(ExitReason::PeerGone) => {
+                    state_clone.log(&app_clone, LogEntry::warn(
+                        "AutoBridge Mac ha chiuso la sessione — chiedi al cliente il nuovo codice"
+                    )).await;
+                    break;
+                }
+                Ok(ExitReason::RelayLost) => {
+                    attempt = 0; // era connesso: nuovo budget di tentativi
+                    state_clone.log(&app_clone, LogEntry::warn(
+                        "Connessione relay persa — riconnessione automatica…"
+                    )).await;
+                }
+                Err(ProxyError::Fatal(e)) => {
+                    state_clone.log(&app_clone, LogEntry::error(e)).await;
+                    break;
+                }
+                Err(ProxyError::Retry(e)) => {
+                    state_clone.log(&app_clone, LogEntry::warn(e)).await;
+                }
+            }
+            attempt += 1;
+            if attempt > MAX_RETRY {
+                state_clone.log(&app_clone, LogEntry::error(
+                    "Impossibile riconnettersi — controlla internet e il codice sessione"
+                )).await;
+                break;
+            }
+            state_clone.set_status(&app_clone, "Connecting").await;
+            // Attesa prima del nuovo tentativo, interrompibile da Disconnetti.
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                _ = cmd_rx.recv() => {
+                    state_clone.log(&app_clone, LogEntry::info("Disconnessione richiesta")).await;
+                    break;
+                }
             }
         }
         state_clone.set_status(&app_clone, "Disconnected").await;

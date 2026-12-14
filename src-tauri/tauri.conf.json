@@ -1,6 +1,6 @@
 {
   "productName": "AutoBridge Service",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "identifier": "com.autobridge.service",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -27,7 +27,9 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi"],
+    "targets": [
+      "nsis"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -38,7 +40,11 @@
     "windows": {
       "certificateThumbprint": null,
       "digestAlgorithm": "sha256",
-      "timestampUrl": ""
+      "timestampUrl": "",
+      "nsis": {
+        "installMode": "perMachine",
+        "installerHooks": "./windows/hooks.nsh"
+      }
     }
   }
 }

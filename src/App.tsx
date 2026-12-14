@@ -117,7 +117,6 @@ export default function App() {
   useEffect(() => {
     invoke<InterfaceInfo[]>("get_interfaces").then(ifaces => {
       setInterfaces(ifaces);
-      if (ifaces[0]?.ip_addresses[0]) setConfig(p => ({ ...p, local_bind_ip: ifaces[0].ip_addresses[0] }));
     }).catch(console.error);
     invoke<LogEntry[]>("get_logs").then(setLogs).catch(console.error);
     invoke<string>("get_status").then(s => setStatus(s as ConnectionStatus)).catch(console.error);
@@ -131,7 +130,7 @@ export default function App() {
   useEffect(() => { logEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [logs]);
 
   const handleConnect = async () => {
-    setError(null); setIsBusy(true);
+    setError(null); setIsBusy(true); setVin("");
     try { await invoke("update_config", { config }); await invoke("connect"); }
     catch (err) { setError(String(err)); setIsBusy(false); }
   };
@@ -154,7 +153,7 @@ export default function App() {
   const isConnecting = status === "Connecting";
   const locked = isConnected || isConnecting;
   const sessionValid = config.session_id.trim().length === 6;
-  const canConnect = !locked && sessionValid && config.local_bind_ip.trim().length > 0;
+  const canConnect = !locked && sessionValid;
   const st = statusInfo(status);
   const vinChars = (vin || "— — — — — — — — — — — — — — — — —").split("");
 
@@ -176,7 +175,7 @@ export default function App() {
         <div style={S.logoRow}>
           <div style={S.logoMark}>‹/›</div>
           <span style={S.logoText}>AutoBridge <span style={{ color: C.blue }}>Service</span></span>
-          <span style={S.badge}>v0.2.0</span>
+          <span style={S.badge}>v0.3.0</span>
           <span style={{ ...S.badge, color: C.muted, borderColor: `${C.muted}33`, background: `${C.muted}10` }}>ISTA · Tunnel</span>
         </div>
         <div style={{
@@ -237,7 +236,7 @@ export default function App() {
               onChange={e => setConfig(p => ({ ...p, local_bind_ip: e.target.value }))}
               disabled={locked}
             >
-              {interfaces.length === 0 && <option value="">Nessuna interfaccia trovata</option>}
+              <option value="">Automatico — tutte le schede (consigliato)</option>
               {interfaces.flatMap(iface => iface.ip_addresses.map(ip => (
                 <option key={`${iface.name}-${ip}`} value={ip}>{iface.name} — {ip}</option>
               )))}
