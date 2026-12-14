@@ -94,19 +94,32 @@ async fn connect(
         const MAX_RETRY: u32 = 40; // ~2 minuti di tentativi
         let mut cmd_rx = cmd_rx;
         let mut attempt: u32 = 0;
+        let mut ever_connected = false;
+        // ID stabile per tutta la sessione: il relay riconosce lo stesso PC e lo
+        // fa rientrare subito anche se il vecchio socket non è ancora scaduto.
+        let device_id = format!("win-{:x}", std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
         loop {
-            match proxy::run_proxy(app_clone.clone(), state_clone.clone(), &mut cmd_rx).await {
+            match proxy::run_proxy(app_clone.clone(), state_clone.clone(), &mut cmd_rx, &device_id).await {
                 Ok(ExitReason::UserDisconnect) => break,
                 Ok(ExitReason::PeerGone) => {
-                    state_clone.log(&app_clone, LogEntry::warn(
-                        "AutoBridge Mac ha chiuso la sessione — chiedi al cliente il nuovo codice"
+                    state_clone.log(&app_clone, LogEntry::error(
+                        "AutoBridge Mac assente da oltre 3 minuti — chiedi al cliente di riaprire l'app e il nuovo codice"
                     )).await;
                     break;
                 }
                 Ok(ExitReason::RelayLost) => {
+                    ever_connected = true;
                     attempt = 0; // era connesso: nuovo budget di tentativi
                     state_clone.log(&app_clone, LogEntry::warn(
                         "Connessione relay persa — riconnessione automatica…"
+                    )).await;
+                }
+                // Dopo un riavvio del relay la sessione sparisce finché il Mac non
+                // la ricrea (stesso codice, entro pochi secondi): continua a provare.
+                Err(ProxyError::Fatal(e)) if ever_connected && e.contains("non trovato") => {
+                    state_clone.log(&app_clone, LogEntry::warn(
+                        "Sessione momentaneamente non disponibile — attendo che il Mac si riconnetta…"
                     )).await;
                 }
                 Err(ProxyError::Fatal(e)) => {

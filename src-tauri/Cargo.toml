@@ -1,6 +1,6 @@
 [package]
 name = "autobridge-win"
-version = "0.3.0"
+version = "0.3.1"
 description = "AutoBridge Win — DoIP/WebSocket proxy for Windows"
 authors = ["AutoBridge Team"]
 license = "MIT"

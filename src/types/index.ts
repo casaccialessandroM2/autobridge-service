@@ -18,4 +18,4 @@ export interface LogEntry {
   message:   string;
 }
 
-export type ConnectionStatus = "Disconnected" | "Connecting" | "Connected";
+export type ConnectionStatus = "Disconnected" | "Connecting" | "Connected" | "WaitingPeer";

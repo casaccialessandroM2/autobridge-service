@@ -31,6 +31,9 @@ const CH_UDP: u8 = 0x01;
 
 /// Watchdog: se dal relay non arriva nulla per così tanto, la connessione è morta.
 const RELAY_SILENCE_MS: u64 = 15_000;
+/// Se AutoBridge Mac resta assente così a lungo, la sessione si considera chiusa
+/// (il Mac si riconnette da solo con lo stesso codice entro pochi secondi).
+const PEER_GRACE_MS: u64 = 180_000;
 
 const R_NONE: u8 = 0;
 const R_RELAY_LOST: u8 = 1;
@@ -82,9 +85,10 @@ impl Drop for TaskGuard {
 // ── Public entry point ─────────────────────────────────────────────────────
 
 pub async fn run_proxy(
-    app:    AppHandle,
-    state:  Arc<AppState>,
-    cmd_rx: &mut mpsc::Receiver<ProxyCommand>,
+    app:       AppHandle,
+    state:     Arc<AppState>,
+    cmd_rx:    &mut mpsc::Receiver<ProxyCommand>,
+    device_id: &str,
 ) -> Result<ExitReason, ProxyError> {
 
     let config = state.config.lock().await.clone();
@@ -110,59 +114,76 @@ pub async fn run_proxy(
     );
     let _ = udp_sock.set_broadcast(true);
 
-    let device_id = format!("win-{:x}", now_ms());
-
     // ── Connessione al relay ───────────────────────────────────────────────
     state.log(&app, LogEntry::info(format!("Connessione al relay: {relay_url}"))).await;
 
-    let (ws_stream, _) = timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(&relay_url))
-        .await
-        .map_err(|_| ProxyError::Retry(format!("Timeout connessione relay {relay_url}")))?
-        .map_err(|e| ProxyError::Retry(format!("Relay non raggiungibile: {e}")))?;
+    // Connessione + ingresso nella sessione, interrompibile subito da Disconnetti.
+    let setup = async {
+        let (ws_stream, _) = timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(&relay_url))
+            .await
+            .map_err(|_| ProxyError::Retry(format!("Timeout connessione relay {relay_url}")))?
+            .map_err(|e| ProxyError::Retry(format!("Relay non raggiungibile: {e}")))?;
 
-    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+        let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
-    let join_msg = json!({
-        "type": "join", "platform": "windows",
-        "session_id": session_id, "device_id": device_id,
-    });
-    ws_tx.send(Message::Text(join_msg.to_string().into())).await
-        .map_err(|e| ProxyError::Retry(format!("Invio join fallito: {e}")))?;
+        let join_msg = json!({
+            "type": "join", "platform": "windows",
+            "session_id": session_id, "device_id": device_id,
+        });
+        ws_tx.send(Message::Text(join_msg.to_string().into())).await
+            .map_err(|e| ProxyError::Retry(format!("Invio join fallito: {e}")))?;
 
-    // Attendi session_joined
-    timeout(Duration::from_secs(15), async {
-        while let Some(msg) = ws_rx.next().await {
-            if let Ok(Message::Text(text)) = msg {
-                if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                    match val.get("type").and_then(|t| t.as_str()) {
-                        Some("session_joined") => {
-                            if let Some(v) = val.get("vin").and_then(|x| x.as_str()) {
-                                if !v.is_empty() { let _ = app.emit("vin_detected", v); }
+        // Attendi session_joined (→ true se il Mac è presente)
+        let joined: bool = timeout(Duration::from_secs(15), async {
+            while let Some(msg) = ws_rx.next().await {
+                if let Ok(Message::Text(text)) = msg {
+                    if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                        match val.get("type").and_then(|t| t.as_str()) {
+                            Some("session_joined") => {
+                                if let Some(v) = val.get("vin").and_then(|x| x.as_str()) {
+                                    if !v.is_empty() { let _ = app.emit("vin_detected", v); }
+                                }
+                                let online = val.get("peer_online").and_then(|x| x.as_bool()).unwrap_or(true);
+                                return Ok(online);
                             }
-                            return Ok(());
+                            Some("error") => {
+                                let reason = val.get("reason").or_else(|| val.get("message"))
+                                    .and_then(|r| r.as_str()).unwrap_or("sconosciuto").to_string();
+                                // "già occupata" = nostra vecchia connessione non ancora scaduta
+                                // sul relay (max 10s): transitorio, si riprova.
+                                return Err(if reason.contains("occupata") {
+                                    ProxyError::Retry(format!("Relay: {reason}"))
+                                } else {
+                                    ProxyError::Fatal(format!("Relay: {reason}"))
+                                });
+                            }
+                            _ => {}
                         }
-                        Some("error") => {
-                            let reason = val.get("reason").or_else(|| val.get("message"))
-                                .and_then(|r| r.as_str()).unwrap_or("sconosciuto").to_string();
-                            // "già occupata" = nostra vecchia connessione non ancora scaduta
-                            // sul relay (max 10s): transitorio, si riprova.
-                            return Err(if reason.contains("occupata") {
-                                ProxyError::Retry(format!("Relay: {reason}"))
-                            } else {
-                                ProxyError::Fatal(format!("Relay: {reason}"))
-                            });
-                        }
-                        _ => {}
                     }
                 }
             }
+            Err(ProxyError::Retry("Relay chiuso prima di session_joined".into()))
+        }).await
+        .map_err(|_| ProxyError::Retry("Timeout attesa sessione relay (15s)".into()))??;
+        Ok::<_, ProxyError>((ws_tx, ws_rx, joined))
+    };
+    let (mut ws_tx, mut ws_rx, peer_online) = tokio::select! {
+        r = setup => r?,
+        _ = cmd_rx.recv() => {
+            state.log(&app, LogEntry::info("Connessione annullata")).await;
+            return Ok(ExitReason::UserDisconnect);
         }
-        Err(ProxyError::Retry("Relay chiuso prima di session_joined".into()))
-    }).await
-    .map_err(|_| ProxyError::Retry("Timeout attesa sessione relay (15s)".into()))??;
+    };
 
     state.log(&app, LogEntry::info(format!("Sessione relay attiva [{session_id}]"))).await;
-    state.set_status(&app, "Connected").await;
+    // Mac assente al momento dell'ingresso: attesa (si riconnette da solo).
+    let peer_off_at = Arc::new(AtomicU64::new(if peer_online { 0 } else { now_ms() }));
+    if peer_online {
+        state.set_status(&app, "Connected").await;
+    } else {
+        state.log(&app, LogEntry::warn("AutoBridge Mac non è collegato al momento — attendo che rientri…")).await;
+        state.set_status(&app, "WaitingPeer").await;
+    }
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let reason   = Arc::new(AtomicU8::new(R_NONE));
@@ -223,6 +244,7 @@ pub async fn run_proxy(
         let reason  = reason.clone();
         let sd      = shutdown.clone();
         let last_rx = last_rx.clone();
+        let peer_off = peer_off_at.clone();
         tasks.push(tokio::spawn(async move {
             let route = |buf: Vec<u8>, bcast: &broadcast::Sender<Vec<u8>>| -> Option<(u8, Vec<u8>)> {
                 let (&ch, rest) = buf.split_first()?;
@@ -262,8 +284,18 @@ pub async fn run_proxy(
                         }
                     }
                     Some("peer_disconnected") => {
-                        let _ = reason.compare_exchange(R_NONE, R_PEER_GONE, Ordering::SeqCst, Ordering::SeqCst);
-                        break;
+                        // NON chiudiamo: il Mac si riconnette da solo con lo stesso
+                        // codice. Attesa con limite (vedi PEER_GRACE_MS).
+                        peer_off.store(now_ms(), Ordering::Relaxed);
+                        st_w.log(&app_w, LogEntry::warn(
+                            "AutoBridge Mac temporaneamente disconnesso — attendo che rientri…")).await;
+                        st_w.set_status(&app_w, "WaitingPeer").await;
+                    }
+                    Some("peer_connected") => {
+                        if peer_off.swap(0, Ordering::Relaxed) != 0 {
+                            st_w.log(&app_w, LogEntry::info("AutoBridge Mac di nuovo collegato")).await;
+                        }
+                        st_w.set_status(&app_w, "Connected").await;
                     }
                     _ => {}
                 }
@@ -342,6 +374,11 @@ pub async fn run_proxy(
                 // Watchdog: relay muto troppo a lungo = connessione mezza morta.
                 if now_ms().saturating_sub(last_rx.load(Ordering::Relaxed)) > RELAY_SILENCE_MS {
                     let _ = reason.compare_exchange(R_NONE, R_RELAY_LOST, Ordering::SeqCst, Ordering::SeqCst);
+                    shutdown.store(true, Ordering::Relaxed);
+                }
+                let off = peer_off_at.load(Ordering::Relaxed);
+                if off != 0 && now_ms().saturating_sub(off) > PEER_GRACE_MS {
+                    let _ = reason.compare_exchange(R_NONE, R_PEER_GONE, Ordering::SeqCst, Ordering::SeqCst);
                     shutdown.store(true, Ordering::Relaxed);
                 }
                 if shutdown.load(Ordering::Relaxed) {

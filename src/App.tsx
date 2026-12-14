@@ -91,6 +91,7 @@ const btnStyle = (bg: string, fg: string): React.CSSProperties => ({
 function statusInfo(s: ConnectionStatus) {
   if (s === "Connected") return { color: C.green, label: "Tecnico connesso" };
   if (s === "Connecting") return { color: C.warn, label: "Connessione…" };
+  if (s === "WaitingPeer") return { color: C.warn, label: "In attesa del Mac" };
   return { color: C.danger, label: "Non connesso" };
 }
 function logColor(l: string) {
@@ -151,7 +152,10 @@ export default function App() {
 
   const isConnected = status === "Connected";
   const isConnecting = status === "Connecting";
-  const locked = isConnected || isConnecting;
+  const isWaitingPeer = status === "WaitingPeer";
+  // Sessione attiva in qualunque fase (anche in riconnessione): si può sempre
+  // annullare/disconnettere, il pulsante non resta mai bloccato.
+  const locked = isConnected || isConnecting || isWaitingPeer;
   const sessionValid = config.session_id.trim().length === 6;
   const canConnect = !locked && sessionValid;
   const st = statusInfo(status);
@@ -175,7 +179,7 @@ export default function App() {
         <div style={S.logoRow}>
           <div style={S.logoMark}>‹/›</div>
           <span style={S.logoText}>AutoBridge <span style={{ color: C.blue }}>Service</span></span>
-          <span style={S.badge}>v0.3.0</span>
+          <span style={S.badge}>v0.3.1</span>
           <span style={{ ...S.badge, color: C.muted, borderColor: `${C.muted}33`, background: `${C.muted}10` }}>ISTA · Tunnel</span>
         </div>
         <div style={{
@@ -298,16 +302,16 @@ export default function App() {
           <button
             style={{
               ...btnStyle(
-                isConnected ? "#C0272D" : isConnecting ? "#1a1030" : `linear-gradient(135deg,${C.blue},${C.navy} 60%,${C.red})`,
+                locked ? (isConnecting ? "#3a1a26" : "#C0272D") : `linear-gradient(135deg,${C.blue},${C.navy} 60%,${C.red})`,
                 "#fff"
               ),
               height: 50, opacity: (!locked && !canConnect) || isBusy ? 0.5 : 1,
               cursor: (!locked && !canConnect) || isBusy ? "not-allowed" : "pointer",
             }}
-            onClick={isConnected ? handleDisconnect : handleConnect}
-            disabled={isBusy || isConnecting || (!locked && !canConnect)}
+            onClick={locked ? handleDisconnect : handleConnect}
+            disabled={(isBusy && !locked) || (!locked && !canConnect)}
           >
-            {isConnecting ? <><span style={spinner} /> Connessione…</> : isConnected ? "Disconnetti" : "Connetti"}
+            {isConnecting ? <><span style={spinner} /> Connessione… (Annulla)</> : locked ? "Disconnetti" : "Connetti"}
           </button>
         </aside>
 
