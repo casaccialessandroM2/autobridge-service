@@ -1,6 +1,6 @@
 {
   "productName": "AutoBridge Service",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "identifier": "com.autobridge.service",
   "build": {
     "beforeDevCommand": "npm run dev",

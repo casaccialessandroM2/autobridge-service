@@ -179,7 +179,7 @@ export default function App() {
         <div style={S.logoRow}>
           <div style={S.logoMark}>‹/›</div>
           <span style={S.logoText}>AutoBridge <span style={{ color: C.blue }}>Service</span></span>
-          <span style={S.badge}>v0.3.1</span>
+          <span style={S.badge}>v0.3.2</span>
           <span style={{ ...S.badge, color: C.muted, borderColor: `${C.muted}33`, background: `${C.muted}10` }}>ISTA · Tunnel</span>
         </div>
         <div style={{
